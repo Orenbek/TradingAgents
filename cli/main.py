@@ -1,5 +1,12 @@
-from typing import Optional
+from typing import Optional, Any
 import datetime
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+import uuid
 import typer
 from pathlib import Path
 from functools import wraps
@@ -18,7 +25,6 @@ from rich.layout import Layout
 from rich.text import Text
 from rich.table import Table
 from collections import deque
-import time
 from rich.tree import Tree
 from rich import box
 from rich.align import Align
@@ -36,8 +42,167 @@ console = Console()
 app = typer.Typer(
     name="TradingAgents",
     help="TradingAgents CLI: Multi-Agents LLM Financial Trading Framework",
-    add_completion=True,  # Enable shell completion
+    add_completion=True,
 )
+jobs_app = typer.Typer(help="Background job commands for non-interactive execution")
+
+
+PROVIDER_CHOICES = [
+    "openai",
+    "google",
+    "anthropic",
+    "xai",
+    "deepseek",
+    "qwen",
+    "glm",
+    "openrouter",
+    "azure",
+    "ollama",
+]
+RESEARCH_DEPTH_CHOICES = [1, 3, 5]
+OPENAI_REASONING_EFFORT_CHOICES = ["medium", "high", "low"]
+ANTHROPIC_EFFORT_CHOICES = ["high", "medium", "low"]
+GOOGLE_THINKING_LEVEL_CHOICES = ["high", "minimal"]
+OUTPUT_LANGUAGE_CHOICES = [
+    "English",
+    "Chinese",
+    "Japanese",
+    "Korean",
+    "Hindi",
+    "Spanish",
+    "Portuguese",
+    "French",
+    "German",
+    "Arabic",
+    "Russian",
+]
+
+
+def get_model_choices(provider: str, mode: str) -> list[str]:
+    provider = provider.lower()
+    if provider in {"openrouter", "azure"}:
+        return []
+    try:
+        return [value for _, value in get_model_options(provider, mode)]
+    except Exception:
+        return []
+
+
+def get_jobs_submit_schema() -> dict[str, Any]:
+    return {
+        "command": "jobs submit",
+        "description": "Submit a non-interactive TradingAgents analysis job and return immediately with a job_id.",
+        "parameters": [
+            {
+                "name": "ticker",
+                "type": "string",
+                "required": True,
+                "default": None,
+                "help": "Ticker symbol to analyze.",
+            },
+            {
+                "name": "date",
+                "type": "string",
+                "required": True,
+                "default": None,
+                "help": "Analysis date in YYYY-MM-DD.",
+            },
+            {
+                "name": "analyst",
+                "type": "string[]",
+                "required": False,
+                "default": ["market"],
+                "enum": [a.value for a in AnalystType],
+                "help": "Analyst to include. Repeat the flag for multiple values.",
+            },
+            {
+                "name": "research_depth",
+                "type": "integer",
+                "required": False,
+                "default": 1,
+                "enum": RESEARCH_DEPTH_CHOICES,
+                "help": "Debate depth / rounds.",
+            },
+            {
+                "name": "llm_provider",
+                "type": "string",
+                "required": False,
+                "default": "openai",
+                "enum": PROVIDER_CHOICES,
+                "help": "LLM provider key.",
+            },
+            {
+                "name": "shallow_thinker",
+                "type": "string",
+                "required": False,
+                "default": DEFAULT_CONFIG["quick_think_llm"],
+                "help": "Model for quick thinking.",
+            },
+            {
+                "name": "deep_thinker",
+                "type": "string",
+                "required": False,
+                "default": DEFAULT_CONFIG["deep_think_llm"],
+                "help": "Model for deep thinking.",
+            },
+            {
+                "name": "output_language",
+                "type": "string",
+                "required": False,
+                "default": "English",
+                "enum": OUTPUT_LANGUAGE_CHOICES,
+                "help": "Output language. Custom strings are also accepted.",
+            },
+            {
+                "name": "checkpoint",
+                "type": "boolean",
+                "required": False,
+                "default": True,
+                "help": "Enable checkpoint resume for jobs.",
+            },
+            {
+                "name": "google_thinking_level",
+                "type": "string|null",
+                "required": False,
+                "default": None,
+                "enum": GOOGLE_THINKING_LEVEL_CHOICES,
+                "help": "Gemini thinking mode.",
+            },
+            {
+                "name": "openai_reasoning_effort",
+                "type": "string|null",
+                "required": False,
+                "default": None,
+                "enum": OPENAI_REASONING_EFFORT_CHOICES,
+                "help": "OpenAI reasoning effort.",
+            },
+            {
+                "name": "anthropic_effort",
+                "type": "string|null",
+                "required": False,
+                "default": None,
+                "enum": ANTHROPIC_EFFORT_CHOICES,
+                "help": "Anthropic effort level.",
+            },
+            {
+                "name": "json",
+                "type": "boolean",
+                "required": False,
+                "default": False,
+                "help": "Emit machine-readable JSON.",
+            },
+        ],
+        "notes": {
+            "provider_model_choices": {
+                provider: {
+                    "quick": get_model_choices(provider, "quick"),
+                    "deep": get_model_choices(provider, "deep"),
+                }
+                for provider in PROVIDER_CHOICES
+            },
+            "reports": "Successful jobs include artifacts.reports_dir and artifacts.complete_report in status/result payloads.",
+        },
+    }
 
 
 # Create a deque to store recent messages with a maximum length
@@ -926,33 +1091,198 @@ def format_tool_args(args, max_length=80) -> str:
         return result[:max_length - 3] + "..."
     return result
 
-def run_analysis(checkpoint: bool = False):
-    # First get all user selections
-    selections = get_user_selections()
 
-    # Create config with selected research depth
+
+def build_config_from_selections(selections: dict[str, Any], checkpoint: bool = False) -> dict[str, Any]:
     config = DEFAULT_CONFIG.copy()
     config["max_debate_rounds"] = selections["research_depth"]
     config["max_risk_discuss_rounds"] = selections["research_depth"]
     config["quick_think_llm"] = selections["shallow_thinker"]
     config["deep_think_llm"] = selections["deep_thinker"]
-    config["backend_url"] = selections["backend_url"]
+    config["backend_url"] = selections.get("backend_url")
     config["llm_provider"] = selections["llm_provider"].lower()
-    # Provider-specific thinking configuration
     config["google_thinking_level"] = selections.get("google_thinking_level")
     config["openai_reasoning_effort"] = selections.get("openai_reasoning_effort")
     config["anthropic_effort"] = selections.get("anthropic_effort")
     config["output_language"] = selections.get("output_language", "English")
     config["checkpoint_enabled"] = checkpoint
+    return config
 
-    # Create stats callback handler for tracking LLM/tool calls
+
+def get_selected_analyst_keys(selections: dict[str, Any]) -> list[str]:
+    selected_set = {analyst.value if hasattr(analyst, "value") else str(analyst) for analyst in selections["analysts"]}
+    return [a for a in ANALYST_ORDER if a in selected_set]
+
+
+def prepare_run_paths(config: dict[str, Any], ticker: str, analysis_date: str) -> dict[str, Path]:
+    results_dir = Path(config["results_dir"]) / ticker / analysis_date
+    results_dir.mkdir(parents=True, exist_ok=True)
+    report_dir = results_dir / "reports"
+    report_dir.mkdir(parents=True, exist_ok=True)
+    log_file = results_dir / "message_tool.log"
+    log_file.touch(exist_ok=True)
+    return {
+        "results_dir": results_dir,
+        "report_dir": report_dir,
+        "log_file": log_file,
+    }
+
+
+def append_message_log(log_file: Path, line: str):
+    with open(log_file, "a", encoding="utf-8") as f:
+        f.write(line + "\n")
+
+
+def write_json_atomic(path: Path, data: dict[str, Any]):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_suffix(path.suffix + ".tmp")
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
+    os.replace(tmp_path, path)
+
+
+def read_json_file(path: Path) -> dict[str, Any]:
+    with open(path, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def to_jsonable(value: Any) -> Any:
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    if isinstance(value, list):
+        return [to_jsonable(item) for item in value]
+    if isinstance(value, dict):
+        return {key: to_jsonable(val) for key, val in value.items()}
+    content = extract_content_string(getattr(value, "content", None))
+    if content is not None:
+        return content
+    if hasattr(value, "model_dump"):
+        try:
+            return to_jsonable(value.model_dump())
+        except Exception:
+            pass
+    return str(value)
+
+
+def create_job_id(ticker: str) -> str:
+    stamp = datetime.datetime.utcnow().strftime("%Y%m%dT%H%M%SZ")
+    slug = ticker.lower().replace(".", "-")
+    return f"{stamp}-{slug}-{uuid.uuid4().hex[:8]}"
+
+
+def is_pid_running(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    return True
+
+
+def write_safe_state_log(config: dict[str, Any], ticker: str, analysis_date: str, final_state: dict[str, Any]) -> Path:
+    directory = Path(config["results_dir"]) / ticker / "TradingAgentsStrategy_logs"
+    directory.mkdir(parents=True, exist_ok=True)
+    log_path = directory / f"full_states_log_{analysis_date}.json"
+    payload = {
+        key: to_jsonable(value)
+        for key, value in final_state.items()
+        if key != "messages"
+    }
+    with open(log_path, "w", encoding="utf-8") as f:
+        json.dump(payload, f, indent=2, ensure_ascii=False)
+    return log_path
+
+
+def build_job_paths(job_id: str) -> dict[str, Path]:
+    job_dir = Path(DEFAULT_CONFIG["jobs_dir"]) / job_id
+    return {
+        "job_dir": job_dir,
+        "spec": job_dir / "spec.json",
+        "status": job_dir / "status.json",
+        "runtime": job_dir / "runtime.json",
+        "stdout": job_dir / "stdout.log",
+        "stderr": job_dir / "stderr.log",
+        "result": job_dir / "result.json",
+        "error": job_dir / "error.json",
+    }
+
+
+def build_noninteractive_selections(
+    ticker: str,
+    analysis_date: str,
+    analysts: list[str],
+    research_depth: int,
+    llm_provider: str,
+    shallow_thinker: str,
+    deep_thinker: str,
+    output_language: str,
+    google_thinking_level: Optional[str] = None,
+    openai_reasoning_effort: Optional[str] = None,
+    anthropic_effort: Optional[str] = None,
+) -> dict[str, Any]:
+    analyst_values = [AnalystType(a) for a in analysts]
+    return {
+        "ticker": ticker,
+        "analysis_date": analysis_date,
+        "analysts": analyst_values,
+        "research_depth": research_depth,
+        "llm_provider": llm_provider,
+        "backend_url": DEFAULT_CONFIG.get("backend_url"),
+        "shallow_thinker": shallow_thinker,
+        "deep_thinker": deep_thinker,
+        "google_thinking_level": google_thinking_level,
+        "openai_reasoning_effort": openai_reasoning_effort,
+        "anthropic_effort": anthropic_effort,
+        "output_language": output_language,
+    }
+
+
+def run_analysis_noninteractive(selections: dict[str, Any], checkpoint: bool = True) -> dict[str, Any]:
+    config = build_config_from_selections(selections, checkpoint=checkpoint)
+    selected_analyst_keys = get_selected_analyst_keys(selections)
     stats_handler = StatsCallbackHandler()
+    graph = TradingAgentsGraph(
+        selected_analyst_keys,
+        config=config,
+        debug=False,
+        callbacks=[stats_handler],
+    )
+    paths = prepare_run_paths(config, selections["ticker"], selections["analysis_date"])
+    original_log_state = graph._log_state
 
-    # Normalize analyst selection to predefined order (selection is a 'set', order is fixed)
-    selected_set = {analyst.value for analyst in selections["analysts"]}
-    selected_analyst_keys = [a for a in ANALYST_ORDER if a in selected_set]
+    def safe_log_state(trade_date, final_state):
+        write_safe_state_log(config, selections["ticker"], str(trade_date), final_state)
 
-    # Initialize the graph with callbacks bound to LLMs
+    graph._log_state = safe_log_state
+    try:
+        final_state, decision = graph.propagate(selections["ticker"], selections["analysis_date"])
+    finally:
+        graph._log_state = original_log_state
+    complete_report = save_report_to_disk(final_state, selections["ticker"], paths["report_dir"])
+    state_log = Path(config["results_dir"]) / selections["ticker"] / "TradingAgentsStrategy_logs" / f"full_states_log_{selections['analysis_date']}.json"
+    result = {
+        "ticker": selections["ticker"],
+        "analysis_date": selections["analysis_date"],
+        "decision": decision,
+        "result_dir": str(paths["results_dir"]),
+        "artifacts": {
+            "message_log": str(paths["log_file"]),
+            "reports_dir": str(paths["report_dir"]),
+            "complete_report": str(complete_report),
+            "state_log": str(state_log),
+        },
+    }
+    append_message_log(paths["log_file"], f"{datetime.datetime.now().strftime('%H:%M:%S')} [System] Completed analysis for {selections['analysis_date']}")
+    return result
+
+
+def run_analysis(checkpoint: bool = False):
+    selections = get_user_selections()
+    config = build_config_from_selections(selections, checkpoint=checkpoint)
+    stats_handler = StatsCallbackHandler()
+    selected_analyst_keys = get_selected_analyst_keys(selections)
+
     graph = TradingAgentsGraph(
         selected_analyst_keys,
         config=config,
@@ -960,33 +1290,28 @@ def run_analysis(checkpoint: bool = False):
         callbacks=[stats_handler],
     )
 
-    # Initialize message buffer with selected analysts
     message_buffer.init_for_analysis(selected_analyst_keys)
-
-    # Track start time for elapsed display
     start_time = time.time()
-
-    # Create result directory
-    results_dir = Path(config["results_dir"]) / selections["ticker"] / selections["analysis_date"]
-    results_dir.mkdir(parents=True, exist_ok=True)
-    report_dir = results_dir / "reports"
-    report_dir.mkdir(parents=True, exist_ok=True)
-    log_file = results_dir / "message_tool.log"
-    log_file.touch(exist_ok=True)
+    paths = prepare_run_paths(config, selections["ticker"], selections["analysis_date"])
+    report_dir = paths["report_dir"]
+    log_file = paths["log_file"]
 
     def save_message_decorator(obj, func_name):
         func = getattr(obj, func_name)
+
         @wraps(func)
         def wrapper(*args, **kwargs):
             func(*args, **kwargs)
             timestamp, message_type, content = obj.messages[-1]
-            content = content.replace("\n", " ")  # Replace newlines with spaces
+            content = content.replace("\n", " ")
             with open(log_file, "a", encoding="utf-8") as f:
                 f.write(f"{timestamp} [{message_type}] {content}\n")
+
         return wrapper
-    
+
     def save_tool_call_decorator(obj, func_name):
         func = getattr(obj, func_name)
+
         @wraps(func)
         def wrapper(*args, **kwargs):
             func(*args, **kwargs)
@@ -994,10 +1319,12 @@ def run_analysis(checkpoint: bool = False):
             args_str = ", ".join(f"{k}={v}" for k, v in args.items())
             with open(log_file, "a", encoding="utf-8") as f:
                 f.write(f"{timestamp} [Tool Call] {tool_name}({args_str})\n")
+
         return wrapper
 
     def save_report_section_decorator(obj, func_name):
         func = getattr(obj, func_name)
+
         @wraps(func)
         def wrapper(section_name, content):
             func(section_name, content)
@@ -1008,53 +1335,39 @@ def run_analysis(checkpoint: bool = False):
                     text = "\n".join(str(item) for item in content) if isinstance(content, list) else content
                     with open(report_dir / file_name, "w", encoding="utf-8") as f:
                         f.write(text)
+
         return wrapper
 
     message_buffer.add_message = save_message_decorator(message_buffer, "add_message")
     message_buffer.add_tool_call = save_tool_call_decorator(message_buffer, "add_tool_call")
     message_buffer.update_report_section = save_report_section_decorator(message_buffer, "update_report_section")
 
-    # Now start the display layout
     layout = create_layout()
 
-    with Live(layout, refresh_per_second=4) as live:
-        # Initial display
+    with Live(layout, refresh_per_second=4):
         update_display(layout, stats_handler=stats_handler, start_time=start_time)
-
-        # Add initial messages
         message_buffer.add_message("System", f"Selected ticker: {selections['ticker']}")
-        message_buffer.add_message(
-            "System", f"Analysis date: {selections['analysis_date']}"
-        )
+        message_buffer.add_message("System", f"Analysis date: {selections['analysis_date']}")
         message_buffer.add_message(
             "System",
             f"Selected analysts: {', '.join(analyst.value for analyst in selections['analysts'])}",
         )
         update_display(layout, stats_handler=stats_handler, start_time=start_time)
 
-        # Update agent status to in_progress for the first analyst
         first_analyst = f"{selections['analysts'][0].value.capitalize()} Analyst"
         message_buffer.update_agent_status(first_analyst, "in_progress")
         update_display(layout, stats_handler=stats_handler, start_time=start_time)
 
-        # Create spinner text
-        spinner_text = (
-            f"Analyzing {selections['ticker']} on {selections['analysis_date']}..."
-        )
+        spinner_text = f"Analyzing {selections['ticker']} on {selections['analysis_date']}..."
         update_display(layout, spinner_text, stats_handler=stats_handler, start_time=start_time)
 
-        # Initialize state and get graph args with callbacks
         init_agent_state = graph.propagator.create_initial_state(
             selections["ticker"], selections["analysis_date"]
         )
-        # Pass callbacks to graph config for tool execution tracking
-        # (LLM tracking is handled separately via LLM constructor)
         args = graph.propagator.get_graph_args(callbacks=[stats_handler])
 
-        # Stream the analysis
         trace = []
         for chunk in graph.graph.stream(init_agent_state, **args):
-            # Process all messages in chunk, deduplicating by message ID
             for message in chunk.get("messages", []):
                 msg_id = getattr(message, "id", None)
                 if msg_id is not None:
@@ -1073,17 +1386,14 @@ def run_analysis(checkpoint: bool = False):
                         else:
                             message_buffer.add_tool_call(tool_call.name, tool_call.args)
 
-            # Update analyst statuses based on report state (runs on every chunk)
             update_analyst_statuses(message_buffer, chunk)
 
-            # Research Team - Handle Investment Debate State
             if chunk.get("investment_debate_state"):
                 debate_state = chunk["investment_debate_state"]
                 bull_hist = debate_state.get("bull_history", "").strip()
                 bear_hist = debate_state.get("bear_history", "").strip()
                 judge = debate_state.get("judge_decision", "").strip()
 
-                # Only update status when there's actual content
                 if bull_hist or bear_hist:
                     update_research_team_status("in_progress")
                 if bull_hist:
@@ -1101,7 +1411,6 @@ def run_analysis(checkpoint: bool = False):
                     update_research_team_status("completed")
                     message_buffer.update_agent_status("Trader", "in_progress")
 
-            # Trading Team
             if chunk.get("trader_investment_plan"):
                 message_buffer.update_report_section(
                     "trader_investment_plan", chunk["trader_investment_plan"]
@@ -1110,7 +1419,6 @@ def run_analysis(checkpoint: bool = False):
                     message_buffer.update_agent_status("Trader", "completed")
                     message_buffer.update_agent_status("Aggressive Analyst", "in_progress")
 
-            # Risk Management Team - Handle Risk Debate State
             if chunk.get("risk_debate_state"):
                 risk_state = chunk["risk_debate_state"]
                 agg_hist = risk_state.get("aggressive_history", "").strip()
@@ -1147,41 +1455,27 @@ def run_analysis(checkpoint: bool = False):
                         message_buffer.update_agent_status("Neutral Analyst", "completed")
                         message_buffer.update_agent_status("Portfolio Manager", "completed")
 
-            # Update the display
             update_display(layout, stats_handler=stats_handler, start_time=start_time)
-
             trace.append(chunk)
 
-        # Get final state and decision
         final_state = trace[-1]
-        decision = graph.process_signal(final_state["final_trade_decision"])
-
-        # Update all agent statuses to completed
         for agent in message_buffer.agent_status:
             message_buffer.update_agent_status(agent, "completed")
-
-        message_buffer.add_message(
-            "System", f"Completed analysis for {selections['analysis_date']}"
-        )
-
-        # Update final report sections
+        message_buffer.add_message("System", f"Completed analysis for {selections['analysis_date']}")
         for section in message_buffer.report_sections.keys():
             if section in final_state:
                 message_buffer.update_report_section(section, final_state[section])
-
         update_display(layout, stats_handler=stats_handler, start_time=start_time)
 
-    # Post-analysis prompts (outside Live context for clean interaction)
     console.print("\n[bold cyan]Analysis Complete![/bold cyan]\n")
 
-    # Prompt to save report
     save_choice = typer.prompt("Save report?", default="Y").strip().upper()
     if save_choice in ("Y", "YES", ""):
         timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
         default_path = Path.cwd() / "reports" / f"{selections['ticker']}_{timestamp}"
         save_path_str = typer.prompt(
             "Save path (press Enter for default)",
-            default=str(default_path)
+            default=str(default_path),
         ).strip()
         save_path = Path(save_path_str)
         try:
@@ -1191,10 +1485,277 @@ def run_analysis(checkpoint: bool = False):
         except Exception as e:
             console.print(f"[red]Error saving report: {e}[/red]")
 
-    # Prompt to display full report
     display_choice = typer.prompt("\nDisplay full report on screen?", default="Y").strip().upper()
     if display_choice in ("Y", "YES", ""):
         display_complete_report(final_state)
+
+
+
+
+def make_status_payload(job_id: str, status: str, spec: dict[str, Any], runtime: dict[str, Any], result: Optional[dict[str, Any]] = None, error: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+    payload = {
+        "job_id": job_id,
+        "status": status,
+        "ticker": spec["ticker"],
+        "analysis_date": spec["analysis_date"],
+        "created_at": runtime.get("created_at"),
+        "started_at": runtime.get("started_at"),
+        "finished_at": runtime.get("finished_at"),
+        "pid": runtime.get("pid"),
+        "exit_code": runtime.get("exit_code"),
+    }
+    if result:
+        payload["result_dir"] = result.get("result_dir")
+        payload["artifacts"] = result.get("artifacts", {})
+        payload["decision"] = result.get("decision")
+    if error:
+        payload["error"] = error
+    return payload
+
+
+def emit_json(data: dict[str, Any]):
+    typer.echo(json.dumps(data, ensure_ascii=False))
+
+
+@jobs_app.command("submit")
+def jobs_submit(
+    ticker: str = typer.Option(..., "--ticker", help="Ticker symbol to analyze."),
+    analysis_date: str = typer.Option(..., "--date", help="Analysis date in YYYY-MM-DD."),
+    analysts: list[str] = typer.Option(["market"], "--analyst", help="Analyst to include. Repeat for multiple values. Choices: market, social, news, fundamentals."),
+    research_depth: int = typer.Option(1, "--research-depth", min=1, help="Debate depth / rounds. Common choices: 1=shallow, 3=medium, 5=deep."),
+    llm_provider: str = typer.Option("openai", "--llm-provider", help="LLM provider key. Choices: openai, google, anthropic, xai, deepseek, qwen, glm, openrouter, azure, ollama."),
+    shallow_thinker: str = typer.Option(DEFAULT_CONFIG["quick_think_llm"], "--shallow-thinker", help="Model for quick thinking. See `agents jobs schema --json` for provider-specific model suggestions."),
+    deep_thinker: str = typer.Option(DEFAULT_CONFIG["deep_think_llm"], "--deep-thinker", help="Model for deep thinking. See `agents jobs schema --json` for provider-specific model suggestions."),
+    output_language: str = typer.Option("English", "--output-language", help="Output language. Common choices: English, Chinese, Japanese, Korean, Hindi, Spanish, Portuguese, French, German, Arabic, Russian."),
+    checkpoint: bool = typer.Option(True, "--checkpoint/--no-checkpoint", help="Enable checkpoint resume for jobs."),
+    google_thinking_level: Optional[str] = typer.Option(None, "--google-thinking-level", help="Gemini thinking mode. Choices: high, minimal."),
+    openai_reasoning_effort: Optional[str] = typer.Option(None, "--openai-reasoning-effort", help="OpenAI reasoning effort. Choices: medium, high, low."),
+    anthropic_effort: Optional[str] = typer.Option(None, "--anthropic-effort", help="Anthropic effort level. Choices: high, medium, low."),
+    json_output: bool = typer.Option(False, "--json", help="Emit machine-readable JSON."),
+):
+    valid_analysts = [a.value for a in AnalystType]
+    normalized_analysts = []
+    for analyst in analysts:
+        value = analyst.lower()
+        if value not in valid_analysts:
+            raise typer.BadParameter(f"Invalid analyst '{analyst}'. Choose from: {', '.join(valid_analysts)}")
+        normalized_analysts.append(value)
+
+    selections = build_noninteractive_selections(
+        ticker=ticker.strip().upper(),
+        analysis_date=analysis_date.strip(),
+        analysts=normalized_analysts,
+        research_depth=research_depth,
+        llm_provider=llm_provider,
+        shallow_thinker=shallow_thinker,
+        deep_thinker=deep_thinker,
+        output_language=output_language,
+        google_thinking_level=google_thinking_level,
+        openai_reasoning_effort=openai_reasoning_effort,
+        anthropic_effort=anthropic_effort,
+    )
+
+    job_id = create_job_id(selections["ticker"])
+    paths = build_job_paths(job_id)
+    paths["job_dir"].mkdir(parents=True, exist_ok=True)
+
+    spec = {
+        "job_id": job_id,
+        "checkpoint": checkpoint,
+        **selections,
+        "analysts": normalized_analysts,
+    }
+    write_json_atomic(paths["spec"], spec)
+
+    runtime = {
+        "created_at": datetime.datetime.utcnow().isoformat() + "Z",
+        "started_at": None,
+        "finished_at": None,
+        "pid": None,
+        "exit_code": None,
+    }
+    write_json_atomic(paths["runtime"], runtime)
+    status_payload = make_status_payload(job_id, "queued", spec, runtime)
+    write_json_atomic(paths["status"], status_payload)
+
+    command = [
+        sys.executable,
+        "-m",
+        "cli.main",
+        "jobs",
+        "_run",
+        str(paths["job_dir"]),
+    ]
+    with open(paths["stdout"], "a", encoding="utf-8") as stdout, open(paths["stderr"], "a", encoding="utf-8") as stderr:
+        proc = subprocess.Popen(
+            command,
+            cwd=str(Path(__file__).resolve().parent.parent),
+            stdin=subprocess.DEVNULL,
+            stdout=stdout,
+            stderr=stderr,
+            start_new_session=True,
+        )
+
+    runtime["pid"] = proc.pid
+    write_json_atomic(paths["runtime"], runtime)
+    status_payload = make_status_payload(job_id, "queued", spec, runtime)
+    write_json_atomic(paths["status"], status_payload)
+
+    response = {
+        "job_id": job_id,
+        "status": "queued",
+        "job_dir": str(paths["job_dir"]),
+        "pid": proc.pid,
+        "ticker": spec["ticker"],
+        "analysis_date": spec["analysis_date"],
+    }
+    if json_output:
+        emit_json(response)
+    else:
+        console.print_json(data=response)
+
+
+
+
+@jobs_app.command("schema")
+def jobs_schema(
+    json_output: bool = typer.Option(True, "--json/--no-json", help="Emit machine-readable JSON."),
+):
+    schema = get_jobs_submit_schema()
+    if json_output:
+        emit_json(schema)
+    else:
+        console.print_json(data=schema)
+
+
+@jobs_app.command("status")
+def jobs_status(
+    job_id: str,
+    json_output: bool = typer.Option(False, "--json", help="Emit machine-readable JSON."),
+):
+    paths = build_job_paths(job_id)
+    if not paths["status"].exists() or not paths["spec"].exists() or not paths["runtime"].exists():
+        raise typer.BadParameter(f"Unknown job_id: {job_id}")
+
+    spec = read_json_file(paths["spec"])
+    runtime = read_json_file(paths["runtime"])
+    status_payload = read_json_file(paths["status"])
+    result = read_json_file(paths["result"]) if paths["result"].exists() else None
+    error = read_json_file(paths["error"]) if paths["error"].exists() else None
+
+    if status_payload["status"] == "running" and runtime.get("pid") and not is_pid_running(runtime["pid"]):
+        if result is not None:
+            status_payload = make_status_payload(job_id, "succeeded", spec, runtime, result=result)
+        elif error is not None:
+            status_payload = make_status_payload(job_id, "failed", spec, runtime, error=error)
+        else:
+            status_payload = make_status_payload(job_id, "unknown", spec, runtime)
+
+    if result is not None and status_payload["status"] not in {"succeeded", "failed"}:
+        status_payload = make_status_payload(job_id, "succeeded", spec, runtime, result=result)
+    if error is not None and status_payload["status"] != "failed":
+        status_payload = make_status_payload(job_id, "failed", spec, runtime, error=error)
+
+    if json_output:
+        emit_json(status_payload)
+    else:
+        console.print_json(data=status_payload)
+
+
+
+
+@jobs_app.command("result")
+def jobs_result(
+    job_id: str,
+    json_output: bool = typer.Option(False, "--json", help="Emit machine-readable JSON."),
+):
+    paths = build_job_paths(job_id)
+    if not paths["status"].exists() or not paths["spec"].exists() or not paths["runtime"].exists():
+        raise typer.BadParameter(f"Unknown job_id: {job_id}")
+
+    status_payload = read_json_file(paths["status"])
+    result = read_json_file(paths["result"]) if paths["result"].exists() else None
+    error = read_json_file(paths["error"]) if paths["error"].exists() else None
+
+    if result is not None:
+        payload = {
+            "job_id": job_id,
+            "status": "succeeded",
+            **result,
+        }
+        if json_output:
+            emit_json(payload)
+        else:
+            console.print_json(data=payload)
+        return
+
+    if error is not None:
+        payload = {
+            "job_id": job_id,
+            "status": "failed",
+            "error": error,
+        }
+        if json_output:
+            emit_json(payload)
+        else:
+            console.print_json(data=payload)
+        raise typer.Exit(code=1)
+
+    payload = {
+        "job_id": job_id,
+        "status": status_payload.get("status", "unknown"),
+        "message": "Result is not available yet.",
+    }
+    if json_output:
+        emit_json(payload)
+    else:
+        console.print_json(data=payload)
+    raise typer.Exit(code=2)
+    path = Path(job_dir)
+    spec = read_json_file(path / "spec.json")
+    runtime_path = path / "runtime.json"
+    status_path = path / "status.json"
+    result_path = path / "result.json"
+    error_path = path / "error.json"
+
+    runtime = read_json_file(runtime_path)
+    runtime["started_at"] = datetime.datetime.utcnow().isoformat() + "Z"
+    runtime["pid"] = os.getpid()
+    write_json_atomic(runtime_path, runtime)
+    write_json_atomic(status_path, make_status_payload(spec["job_id"], "running", spec, runtime))
+
+    try:
+        selections = build_noninteractive_selections(
+            ticker=spec["ticker"],
+            analysis_date=spec["analysis_date"],
+            analysts=spec["analysts"],
+            research_depth=spec["research_depth"],
+            llm_provider=spec["llm_provider"],
+            shallow_thinker=spec["shallow_thinker"],
+            deep_thinker=spec["deep_thinker"],
+            output_language=spec["output_language"],
+            google_thinking_level=spec.get("google_thinking_level"),
+            openai_reasoning_effort=spec.get("openai_reasoning_effort"),
+            anthropic_effort=spec.get("anthropic_effort"),
+        )
+        result = run_analysis_noninteractive(selections, checkpoint=spec.get("checkpoint", True))
+        result["job_id"] = spec["job_id"]
+        write_json_atomic(result_path, result)
+        runtime["finished_at"] = datetime.datetime.utcnow().isoformat() + "Z"
+        runtime["exit_code"] = 0
+        write_json_atomic(runtime_path, runtime)
+        write_json_atomic(status_path, make_status_payload(spec["job_id"], "succeeded", spec, runtime, result=result))
+    except Exception as exc:
+        error = {
+            "type": exc.__class__.__name__,
+            "message": str(exc),
+        }
+        write_json_atomic(error_path, error)
+        runtime["finished_at"] = datetime.datetime.utcnow().isoformat() + "Z"
+        runtime["exit_code"] = 1
+        write_json_atomic(runtime_path, runtime)
+        write_json_atomic(status_path, make_status_payload(spec["job_id"], "failed", spec, runtime, error=error))
+        raise
 
 
 @app.command()
@@ -1212,6 +1773,7 @@ def analyze(
 ):
     if clear_checkpoints:
         from tradingagents.graph.checkpointer import clear_all_checkpoints
+
         n = clear_all_checkpoints(DEFAULT_CONFIG["data_cache_dir"])
         console.print(f"[yellow]Cleared {n} checkpoint(s).[/yellow]")
     run_analysis(checkpoint=checkpoint)

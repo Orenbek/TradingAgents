@@ -108,10 +108,10 @@ git clone https://github.com/TauricResearch/TradingAgents.git
 cd TradingAgents
 ```
 
-Create a virtual environment in any of your favorite environment managers:
+Create a virtual environment:
 ```bash
-conda create -n tradingagents python=3.13
-conda activate tradingagents
+python -m venv .venv
+source .venv/bin/activate
 ```
 
 Install the package and its dependencies:
@@ -161,10 +161,31 @@ cp .env.example .env
 
 Launch the interactive CLI:
 ```bash
-tradingagents          # installed command
-python -m cli.main     # alternative: run directly from source
+uv run agents           # preferred uv entrypoint
+tradingagents           # installed command
+python -m cli.main      # alternative: run directly from source
 ```
 You will see a screen where you can select your desired tickers, analysis date, LLM provider, research depth, and more.
+
+For non-interactive orchestration, use the standalone jobs commands:
+```bash
+uv run jobs submit --ticker SPY --date 2026-04-26 --analyst market --json
+uv run jobs status <job_id> --json
+uv run jobs result <job_id> --json
+uv run jobs schema --json
+```
+
+To inspect submit parameters and common enum/tag values from the CLI, run:
+```bash
+uv run jobs submit --help
+```
+
+To inspect the same parameters in a machine-readable format for orchestrators such as OpenClaw, run:
+```bash
+uv run jobs schema --json
+```
+
+`submit` returns immediately with a `job_id`. When a job succeeds, `status --json` includes the default report artifacts, including `artifacts.reports_dir` and `artifacts.complete_report`.
 
 <p align="center">
   <img src="assets/cli/cli_init.png" width="100%" style="display: inline-block; margin: 0 2%;">

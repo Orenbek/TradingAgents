@@ -1517,6 +1517,59 @@ def emit_json(data: dict[str, Any]):
     typer.echo(json.dumps(data, ensure_ascii=False))
 
 
+def run_job(job_dir: Optional[str] = None):
+    if job_dir is None:
+        if len(sys.argv) < 2:
+            raise typer.BadParameter("Missing job_dir argument")
+        job_dir = sys.argv[1]
+
+    path = Path(job_dir)
+    spec = read_json_file(path / "spec.json")
+    runtime_path = path / "runtime.json"
+    status_path = path / "status.json"
+    result_path = path / "result.json"
+    error_path = path / "error.json"
+
+    runtime = read_json_file(runtime_path)
+    runtime["started_at"] = datetime.datetime.utcnow().isoformat() + "Z"
+    runtime["pid"] = os.getpid()
+    write_json_atomic(runtime_path, runtime)
+    write_json_atomic(status_path, make_status_payload(spec["job_id"], "running", spec, runtime))
+
+    try:
+        selections = build_noninteractive_selections(
+            ticker=spec["ticker"],
+            analysis_date=spec["analysis_date"],
+            analysts=spec["analysts"],
+            research_depth=spec["research_depth"],
+            llm_provider=spec["llm_provider"],
+            shallow_thinker=spec["shallow_thinker"],
+            deep_thinker=spec["deep_thinker"],
+            output_language=spec["output_language"],
+            google_thinking_level=spec.get("google_thinking_level"),
+            openai_reasoning_effort=spec.get("openai_reasoning_effort"),
+            anthropic_effort=spec.get("anthropic_effort"),
+        )
+        result = run_analysis_noninteractive(selections, checkpoint=spec.get("checkpoint", True))
+        result["job_id"] = spec["job_id"]
+        write_json_atomic(result_path, result)
+        runtime["finished_at"] = datetime.datetime.utcnow().isoformat() + "Z"
+        runtime["exit_code"] = 0
+        write_json_atomic(runtime_path, runtime)
+        write_json_atomic(status_path, make_status_payload(spec["job_id"], "succeeded", spec, runtime, result=result))
+    except Exception as exc:
+        error = {
+            "type": exc.__class__.__name__,
+            "message": str(exc),
+        }
+        write_json_atomic(error_path, error)
+        runtime["finished_at"] = datetime.datetime.utcnow().isoformat() + "Z"
+        runtime["exit_code"] = 1
+        write_json_atomic(runtime_path, runtime)
+        write_json_atomic(status_path, make_status_payload(spec["job_id"], "failed", spec, runtime, error=error))
+        raise
+
+
 @jobs_app.command("submit")
 def jobs_submit(
     ticker: str = typer.Option(..., "--ticker", help="Ticker symbol to analyze."),
@@ -1580,10 +1633,8 @@ def jobs_submit(
 
     command = [
         sys.executable,
-        "-m",
-        "cli.main",
-        "jobs",
-        "_run",
+        "-c",
+        "from cli.main import run_job; run_job()",
         str(paths["job_dir"]),
     ]
     with open(paths["stdout"], "a", encoding="utf-8") as stdout, open(paths["stderr"], "a", encoding="utf-8") as stderr:
@@ -1711,51 +1762,6 @@ def jobs_result(
     else:
         console.print_json(data=payload)
     raise typer.Exit(code=2)
-    path = Path(job_dir)
-    spec = read_json_file(path / "spec.json")
-    runtime_path = path / "runtime.json"
-    status_path = path / "status.json"
-    result_path = path / "result.json"
-    error_path = path / "error.json"
-
-    runtime = read_json_file(runtime_path)
-    runtime["started_at"] = datetime.datetime.utcnow().isoformat() + "Z"
-    runtime["pid"] = os.getpid()
-    write_json_atomic(runtime_path, runtime)
-    write_json_atomic(status_path, make_status_payload(spec["job_id"], "running", spec, runtime))
-
-    try:
-        selections = build_noninteractive_selections(
-            ticker=spec["ticker"],
-            analysis_date=spec["analysis_date"],
-            analysts=spec["analysts"],
-            research_depth=spec["research_depth"],
-            llm_provider=spec["llm_provider"],
-            shallow_thinker=spec["shallow_thinker"],
-            deep_thinker=spec["deep_thinker"],
-            output_language=spec["output_language"],
-            google_thinking_level=spec.get("google_thinking_level"),
-            openai_reasoning_effort=spec.get("openai_reasoning_effort"),
-            anthropic_effort=spec.get("anthropic_effort"),
-        )
-        result = run_analysis_noninteractive(selections, checkpoint=spec.get("checkpoint", True))
-        result["job_id"] = spec["job_id"]
-        write_json_atomic(result_path, result)
-        runtime["finished_at"] = datetime.datetime.utcnow().isoformat() + "Z"
-        runtime["exit_code"] = 0
-        write_json_atomic(runtime_path, runtime)
-        write_json_atomic(status_path, make_status_payload(spec["job_id"], "succeeded", spec, runtime, result=result))
-    except Exception as exc:
-        error = {
-            "type": exc.__class__.__name__,
-            "message": str(exc),
-        }
-        write_json_atomic(error_path, error)
-        runtime["finished_at"] = datetime.datetime.utcnow().isoformat() + "Z"
-        runtime["exit_code"] = 1
-        write_json_atomic(runtime_path, runtime)
-        write_json_atomic(status_path, make_status_payload(spec["job_id"], "failed", spec, runtime, error=error))
-        raise
 
 
 @app.command()
